@@ -24,6 +24,14 @@ from evaluation.retrieval_metrics import (
     RetrievalEvaluationResult,
     evaluate_retrieval_case,
 )
+from app.services.generator import (
+    Generator,
+    generate_answer,
+)
+from evaluation.generation_evaluation import (
+    GenerationEvaluationResult,
+    evaluate_generation_case,
+)
 
 
 @dataclass(frozen=True)
@@ -42,7 +50,7 @@ class LayeredCaseEvaluationResult:
     context: ContextEvaluationResult
     answerability: AnswerabilityEvaluationResult | None
     layered: LayeredEvaluationResult
-
+    generation: GenerationEvaluationResult | None = None
 
 def evaluate_context_layer(
     observation: RetrievalObservation,
@@ -83,10 +91,12 @@ def evaluate_context_layer(
     )
 
 
+
 def evaluate_layered_case(
     case: EvaluationCase,
     observation: RetrievalObservation,
     evaluator: SemanticAnswerabilityEvaluator | None = None,
+    generator: Generator | None = None,
 ) -> LayeredCaseEvaluationResult:
     retrieval_result = evaluate_retrieval_case(
         case=case,
@@ -111,24 +121,42 @@ def evaluate_layered_case(
         answerability_result = None
         answerability_check = None
     else:
-        answerability_result = (
-            evaluate_answerability_case(
-                case=case,
-                context=context,
-                evaluator=evaluator,
-            )
+        answerability_result = evaluate_answerability_case(
+            case=case,
+            context=context,
+            evaluator=evaluator,
         )
 
-        answerability_check = (
-            answerability_result.passed
+        answerability_check = answerability_result.passed
+
+    generation_result = None
+    generation_check = None
+
+    if (
+        answerability_result is not None
+        and answerability_result.passed is True
+        and answerability_result.can_generate is True
+        and generator is not None
+    ):
+        generation = generate_answer(
+            generator=generator,
+            question=case.question,
+            context=context.text,
         )
+
+        generation_result = evaluate_generation_case(
+            case=case,
+            generation=generation,
+        )
+
+        generation_check = generation_result.passed
 
     layered_result = evaluate_layered_checks(
         LayerEvaluationChecks(
             retrieval=retrieval_result.passed,
             context=context_result.passed,
             answerability=answerability_check,
-            generation=None,
+            generation=generation_check,
         )
     )
 
@@ -137,4 +165,5 @@ def evaluate_layered_case(
         context=context_result,
         answerability=answerability_result,
         layered=layered_result,
+        generation=generation_result,
     )

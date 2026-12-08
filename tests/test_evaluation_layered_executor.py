@@ -22,6 +22,11 @@ from evaluation.models import (
 from evaluation.retrieval_executor import (
     RetrievalObservation,
 )
+from dataclasses import replace
+
+import pytest
+
+from app.services.generator import GenerationResult
 
 
 class FakeSemanticEvaluator:
@@ -451,3 +456,124 @@ def test_controlled_semantic_mismatch_is_answerability_failure():
         result.layered.first_failure
         == EvaluationLayer.ANSWERABILITY
     )
+
+class FakeGenerator:
+    def __init__(self, text: str):
+        self.text = text
+        self.received_request = None
+
+    def generate(self, request):
+        self.received_request = request
+        return GenerationResult(text=self.text)
+
+
+@pytest.mark.parametrize(
+    "text, expected_status",
+    [
+        ("Expected fact.", LayerStatus.PASS),
+        ("   ", LayerStatus.FAIL),
+    ],
+)
+def test_layered_generation_with_authorized_context(
+    text,
+    expected_status,
+):
+    observation = RetrievalObservation(
+        document_keys=("doc-a",),
+        results=(
+            create_result(
+                document_id=100,
+                document_title="Document A",
+                chunk_id=1000,
+                content="Expected fact.",
+            ),
+        ),
+    )
+
+    evaluator = FakeSemanticEvaluator(
+        AnswerabilityDecision(
+            should_abstain=False,
+            can_generate=True,
+            reason="semantic_evaluation_passed",
+        )
+    )
+
+    generator = FakeGenerator(text)
+
+    result = evaluate_layered_case(
+        case=create_answerable_case(),
+        observation=observation,
+        evaluator=evaluator,
+        generator=generator,
+    )
+
+    assert result.generation is not None
+    assert result.layered.generation == expected_status
+
+    assert generator.received_request is not None
+    assert generator.received_request.question == (
+        "What is the expected fact?"
+    )
+    assert "Expected fact." in generator.received_request.context
+
+    if expected_status == LayerStatus.FAIL:
+        assert result.layered.first_failure == (
+            EvaluationLayer.GENERATION
+        )
+    else:
+        assert result.layered.first_failure is None
+
+
+@pytest.mark.parametrize(
+    "expected_abstained, semantic_allowed, expected_status",
+    [
+        (True, False, LayerStatus.NOT_EVALUATED),
+        (False, False, LayerStatus.BLOCKED),
+        (False, None, LayerStatus.NOT_EVALUATED),
+    ],
+)
+def test_layered_generation_is_not_called_without_approval(
+    expected_abstained,
+    semantic_allowed,
+    expected_status,
+):
+    case = replace(
+        create_answerable_case(),
+        expected_abstained=expected_abstained,
+    )
+
+    observation = RetrievalObservation(
+        document_keys=("doc-a",),
+        results=(
+            create_result(
+                document_id=100,
+                document_title="Document A",
+                chunk_id=1000,
+                content="Expected fact.",
+            ),
+        ),
+    )
+
+    evaluator = None
+
+    if semantic_allowed is not None:
+        evaluator = FakeSemanticEvaluator(
+            AnswerabilityDecision(
+                should_abstain=not semantic_allowed,
+                can_generate=semantic_allowed,
+                reason="controlled_decision",
+            )
+        )
+
+    generator = FakeGenerator("Unexpected answer.")
+
+    result = evaluate_layered_case(
+        case=case,
+        observation=observation,
+        evaluator=evaluator,
+        generator=generator,
+    )
+
+    assert generator.received_request is None
+    assert result.generation is None
+    assert result.layered.generation == expected_status
